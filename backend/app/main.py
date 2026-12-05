@@ -12,7 +12,7 @@ from app.config import settings
 from app.routers import ROUTERS
 from app.store import store
 
-app = FastAPI(title="合同审查台", version="1.0.0")
+app = FastAPI(title="合同审查台", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,6 +21,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 @app.get("/api/health")
 def health() -> dict[str, object]:
@@ -34,7 +35,7 @@ def overview() -> dict[str, object]:
     return store.overview()
 
 
-# 资源路由含 /api/{module}，必须放在 health / overview 之后注册，
-# 否则固定路径会被动态路径抢先匹配。
-for module in ROUTERS:
-    app.include_router(module.router)
+# 办理台账 / 原文版本 / 故障控制路由先注册，通用资源兜底路由最后注册，
+# 避免 /api/handlings、/api/source-versions 等显式路径被 /api/{module} 吞掉。
+for router in ROUTERS:
+    app.include_router(router)

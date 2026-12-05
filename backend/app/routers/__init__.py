@@ -1,6 +1,8 @@
-"""业务路由汇总：所有模块共用一套资源路由，由领域服务完成分派。"""
-from __future__ import annotations
+"""业务路由汇总：通用资源路由与办理台账/版本/故障控制路由。
 
-from app.routers import resource
+办理类显式路径必须先于 ``/api/{module}`` 兜底路由注册，
+否则 ``/api/source-versions`` 等单段路径会被当成未知模块。
+"""
+from app.routers import handling, resource, testing
 
-ROUTERS = [resource]
+ROUTERS = [handling.router, testing.router, resource.router]

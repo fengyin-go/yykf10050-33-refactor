@@ -1,4 +1,9 @@
-"""统一资源接口：查询、导出、登记和动作按模块 key 分派到领域服务。"""
+"""统一资源接口：查询、导出、登记和动作按模块 key 分派到领域服务。
+
+路由层只做 HTTP 边界工作：取参、解析幂等键、把服务返回的
+``WriteOutcome`` 回应给调用方。业务事务、状态流转与台账规则
+全部在 ``app.services`` / ``app.workflow`` 内，路由不做业务判断。
+"""
 from __future__ import annotations
 
 import csv
@@ -8,6 +13,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from app.faults import faults
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
 from app.services import service_for
 
@@ -19,6 +25,15 @@ def require_service(module: str):
     if service is None:
         raise HTTPException(status_code=404, detail=f"未知业务模块：{module}")
     return service
+
+
+def _idempotency_key(request: Request, payload_key: str | None) -> str | None:
+    return payload_key or request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
+
+
+def _response_boundary() -> None:
+    """回应边界埋点：模拟“保存已提交但回复中断”（验收故障闸门）。"""
+    faults.fail("response_send", "response", "reply")
 
 
 @router.get("/{module}", response_model=PageResult[dict])
@@ -57,7 +72,7 @@ def export_entries(
     items, _ = service.list_entries(
         filters=filters, keyword=keyword, status=status, page=1, size=1_000_000)
     output = io.StringIO()
-    output.write("\ufeff")
+    output.write("﻿")
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["id", *service.LIST_FIELDS, "status"])
     for item in items:
@@ -83,16 +98,64 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
 
 
 @router.post("/{module}", response_model=ActionResult)
-def create_entry(module: str, payload: EntryPayload) -> ActionResult:
+def create_entry(module: str, payload: EntryPayload, request: Request) -> ActionResult:
     service = require_service(module)
-    entry, missing = service.create_entry(payload.values)
-    if missing:
-        return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
-    return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry)
+    key = _idempotency_key(request, payload.idempotency_key)
+    outcome = service.create_outcome(
+        payload.values,
+        idempotency_key=key,
+        delivery_id=payload.delivery_id,
+    )
+    if outcome.missing:
+        result = ActionResult(
+            ok=False,
+            message=f"缺少必填字段：{'、'.join(outcome.missing)}",
+            receipt=outcome.receipt,
+            transaction=outcome.receipt,
+            receipt_id=outcome.receipt_id,
+        )
+    else:
+        result = ActionResult(
+            ok=outcome.ok,
+            message=outcome.message,
+            entry=outcome.entry,
+            receipt=outcome.receipt,
+            transaction=outcome.receipt,
+            receipt_id=outcome.receipt_id,
+            original_receipt_id=(outcome.receipt or {}).get("parent_receipt_id")
+            if outcome.replayed else None,
+            replayed=outcome.replayed,
+            conflict=outcome.conflict,
+        )
+    _response_boundary()
+    return result
 
 
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
-def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
+def run_action(
+    module: str, entry_id: int, payload: ActionPayload, request: Request
+) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
-    return ActionResult(ok=entry is not None, message=message, entry=entry)
+    key = _idempotency_key(request, payload.idempotency_key)
+    outcome = service.action_outcome(
+        entry_id,
+        payload.action.strip(),
+        idempotency_key=key,
+        payload=payload,
+    )
+    result = ActionResult(
+        ok=outcome.ok,
+        message=outcome.message,
+        entry=outcome.entry,
+        receipt=outcome.receipt,
+        transaction=outcome.receipt,
+        receipt_id=outcome.receipt_id,
+        original_receipt_id=(
+            (outcome.receipt or {}).get("receipt_id")
+            if outcome.replayed else None
+        ),
+        replayed=outcome.replayed,
+        conflict=outcome.conflict,
+    )
+    _response_boundary()
+    return result
